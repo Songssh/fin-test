@@ -5,6 +5,8 @@ from typing import Any, Protocol, TYPE_CHECKING
 if TYPE_CHECKING:
     from .tools import ToolExecutor
 
+from .progress import ProgressReporter
+
 Message = dict[str, Any]
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class ModelReply:
 class AgentInput:
     message: str
     history: list[Message] = field(default_factory=list)
+    progress: ProgressReporter | None = None
 
 @dataclass(frozen=True)
 class AgentResult:
@@ -30,10 +33,8 @@ class AgentResult:
     # A complete new turn, including tool calls/results, NOT the entire history.
     messages: list[Message]
     tools_used: list[str] = field(default_factory=list)
-
-class ChatModel(Protocol):
-    async def complete(self, messages: list[Message], tools: list[dict[str, Any]]) -> ModelReply: ...
-    async def aclose(self) -> None: ...
+    # Conditional operations omitted after their last execution in this run.
+    omitted_tools: tuple[str, ...] = ()
 
 class Agent(Protocol):
     async def run(self, request: AgentInput, tools: ToolExecutor) -> AgentResult: ...

@@ -1,6 +1,8 @@
 """Backend -> AI chat contract; actual mutations belong to the backend."""
 from typing import Annotated
 
+from app.schemas.jobs import RequestKey
+
 from pydantic import (
     BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator,
 )
@@ -16,7 +18,6 @@ WaitingFundSnapshot = WaitingFundContext
 ChatText = Annotated[
     str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=8000)
 ]
-OpaqueId = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128)]
 
 
 class CoachChatRequest(BaseModel):
@@ -27,7 +28,7 @@ class CoachChatRequest(BaseModel):
     session_id: str = Field(alias="sessionId", strict=True, min_length=1)
     text: ChatText
     # Optional extension. Missing IDs create new work; not synthetic deduplication.
-    request_id: OpaqueId | None = Field(default=None, alias="requestId")
+    request_id: RequestKey | None = Field(default=None, alias="requestId")
     # None means unknown; [] means the backend confirms an empty collection.
     blocks: list[BlockContext] | None = Field(default=None, max_length=128)
     waiting_funds: list[WaitingFundContext] | None = Field(

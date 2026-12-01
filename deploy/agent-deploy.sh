@@ -43,7 +43,7 @@ else
 fi
 
 set_tag() { sed -i "s/^AGENT_IMAGE_TAG=.*/AGENT_IMAGE_TAG=$1/" .env; }
-start_agent() { docker compose up -d --no-deps agent; }
+start_agent() { docker compose up -d --no-deps --scale agent=1 agent; }
 agent_healthy() {
   docker compose exec -T agent python -c \
     "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" \

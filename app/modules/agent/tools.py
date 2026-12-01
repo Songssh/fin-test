@@ -43,6 +43,7 @@ class ToolExecution:
     """A receipt created by the executor, never reconstructed from LLM prose."""
     name: str
     output: dict[str, Any]
+    rejected: bool = False  # A deliberate outcome reported by the registered tool.
 
 
 class ToolRegistry:
@@ -56,7 +57,6 @@ class ToolRegistry:
             self._tools[tool.name] = tool
 
     def schemas(self) -> list[dict[str, Any]]:
-        # Existing BaseLLM accepts FLAT schemas, not provider-specific wrappers.
         return deepcopy([
             {"name": t.name, "description": t.description, "parameters": t.parameters}
             for t in self._tools.values()
@@ -79,14 +79,22 @@ class ToolExecutor:
     def schemas(self) -> list[dict[str, Any]]:
         return self._registry.schemas()
 
-    def executions(self) -> tuple[ToolExecution, ...]:
+    def executions(self, since: int = 0) -> tuple[ToolExecution, ...]:
         """Return isolated receipts for THIS turn only; callers cannot edit them."""
-        return tuple(deepcopy(self._executions))
+        return tuple(deepcopy(self._executions[since:]))
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        output = await self._execute(name, arguments)
+        rejected = False
+        try:
+            output = await self._execute(name, arguments)
+        except ToolRejected as exc:
+            rejected = True
+            output = {"ok": False, "error": exc.code}
+        except Exception:
+            # asyncio cancellation is a BaseException and must propagate.
+            output = {"ok": False, "error": "TOOL_FAILED"}
         # Keep an isolated copy before the agent sees or mutates the return value.
-        self._executions.append(ToolExecution(name, deepcopy(output)))
+        self._executions.append(ToolExecution(name, deepcopy(output), rejected))
         return output
 
     async def _execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -101,15 +109,9 @@ class ToolExecutor:
             validated = tool.validate(deepcopy(arguments))
         except (ValueError, TypeError):
             return {"ok": False, "error": "INVALID_ARGUMENTS"}
-        try:
-            # Identity is host-owned; changes to the copied context do not persist.
-            result = await tool.handler(validated, deepcopy(self._context))
-            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
-            if len(encoded) > self._max_result_chars:
-                return {"ok": False, "error": "TOOL_RESULT_TOO_LARGE"}
-            return {"ok": True, "data": json.loads(encoded)}
-        except ToolRejected as exc:
-            return {"ok": False, "error": exc.code}
-        except Exception:
-            # asyncio cancellation is a BaseException and must propagate.
-            return {"ok": False, "error": "TOOL_FAILED"}
+        # Identity is host-owned; changes to the copied context do not persist.
+        result = await tool.handler(validated, deepcopy(self._context))
+        encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        if len(encoded) > self._max_result_chars:
+            return {"ok": False, "error": "TOOL_RESULT_TOO_LARGE"}
+        return {"ok": True, "data": json.loads(encoded)}

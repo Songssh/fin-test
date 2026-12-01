@@ -1,4 +1,6 @@
 """Fintris snapshot tools and a proposal builder. No HTTP/DB/balance mutation."""
+from pydantic import Field
+
 from app.modules.agent.tools import (
     InvalidToolArguments, Tool, ToolContext, ToolRegistry, ToolRejected,
 )
@@ -12,6 +14,10 @@ TRANSFER_PARAMETERS = {
         "from_block_id": {"type": "integer", "minimum": 1, "description": "출발 블록 ID"},
         "to_block_id": {"type": "integer", "minimum": 1, "description": "도착 블록 ID"},
         "amount": {"type": "integer", "minimum": 1, "description": "이동할 원화 금액(정수)"},
+        "require_sufficient_balance": {
+            "type": "boolean",
+            "description": "잔액이 충분할 때만 제안하라는 요청이면 true. 이번 스냅샷에서 확인한다.",
+        },
     },
     "required": ["from_block_id", "to_block_id", "amount"],
     "additionalProperties": False,
@@ -24,11 +30,14 @@ def no_arguments(arguments: dict) -> dict:
     return {}
 
 
+class _TransferArguments(TransferProposal):
+    require_sufficient_balance: bool = Field(default=False, strict=True)
+
+
 def transfer_arguments(arguments: dict) -> dict:
-    if set(arguments) != {"from_block_id", "to_block_id", "amount"}:
-        raise InvalidToolArguments("Only the two block IDs and amount are allowed")
-    # Strict integers exclude True, floats, strings, zero and negative amounts.
-    return TransferProposal.model_validate(arguments).model_dump()
+    if not arguments.keys() <= _TransferArguments.model_fields.keys():
+        raise InvalidToolArguments("Unexpected transfer argument")
+    return _TransferArguments.model_validate(arguments).model_dump()
 
 
 async def get_blocks(arguments: dict, context: ToolContext) -> dict:
@@ -42,7 +51,7 @@ async def get_waiting_funds(arguments: dict, context: ToolContext) -> dict:
 
 
 async def propose_block_transfer(arguments: dict, context: ToolContext) -> dict:
-    proposal = TransferProposal.model_validate(arguments)
+    proposal = _TransferArguments.model_validate(arguments)
     blocks = context.snapshot.get("blocks")
     if blocks is None:
         raise ToolRejected("BLOCKS_NOT_PROVIDED")
@@ -52,12 +61,17 @@ async def propose_block_transfer(arguments: dict, context: ToolContext) -> dict:
         raise ToolRejected("BLOCK_NOT_FOUND")
     if len(source) != 1 or len(target) != 1:
         raise ToolRejected("AMBIGUOUS_BLOCK_ID")
-    # Deliberately do not check mutable backend rules or claim approval here.
-    # Spring must check ownership, latest balance/status and approval itself.
+    if proposal.require_sufficient_balance:
+        balance = source[0].get("balance")
+        if type(balance) is not int:
+            raise ToolRejected("BALANCE_NOT_PROVIDED")
+        if balance < proposal.amount:
+            raise ToolRejected("INSUFFICIENT_SNAPSHOT_BALANCE")
+    # Spring checks the latest balance, ownership and approval before applying a proposal.
     return {
         "status": "PROPOSAL_PREPARED",
         "requiresUserConfirmation": True,
-        "transfer": proposal.model_dump(by_alias=True),
+        "transfer": proposal.model_dump(by_alias=True, exclude={"require_sufficient_balance"}),
         "fromBlockName": source[0]["name"],
         "toBlockName": target[0]["name"],
     }

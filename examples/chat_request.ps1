@@ -4,12 +4,17 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($InternalToken)) {
-    throw "FINTRIS_INTERNAL_TOKEN 환경변수 또는 -InternalToken 인자가 필요합니다."
+    throw "Set FINTRIS_INTERNAL_TOKEN in this shell."
 }
-# 재시도는 원래 JSON 그대로 사용. 새 메시지마다 새 requestId를 만듭니다.
+$headers = @{"X-Internal-Token" = $InternalToken; "Idempotency-Key" = [guid]::NewGuid().ToString()}
 $payload = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot "coach_chat_request.json") | ConvertFrom-Json
-$payload.requestId = [guid]::NewGuid().ToString()
+$payload.requestId = $headers["Idempotency-Key"]
 $body = [System.Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 10))
-Invoke-RestMethod -Method Post -Uri ($BaseUrl.TrimEnd('/') + "/internal/ai/coach/chat") `
-    -Headers @{"X-Internal-Token" = $InternalToken} `
-    -ContentType "application/json; charset=utf-8" -Body $body | ConvertTo-Json -Depth 10
+$base = $BaseUrl.TrimEnd('/')
+$job = Invoke-RestMethod -Method Post -Uri "$base/internal/ai/coach/chat" -Headers $headers `
+    -ContentType "application/json; charset=utf-8" -Body $body
+do {
+    Start-Sleep -Seconds $job.pollAfterSeconds
+    $snapshot = Invoke-RestMethod -Uri ($base + $job.statusUrl) -Headers $headers
+} while ($snapshot.status -in "queued", "running")
+$snapshot | ConvertTo-Json -Depth 20
