@@ -16,7 +16,7 @@ from app.agent.mood import coach_voice
 from app.modules.agent.contracts import Agent, AgentError, AgentInput, AgentResult, InputInbox
 from app.modules.agent.tools import ToolContext, ToolExecution, ToolExecutor, ToolRegistry
 from app.schemas.coach_chat import CoachChatRequest
-from app.tools.web import web_sources
+from app.tools.web import reply_sources, web_sources
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +126,8 @@ class AgentManager:
                 recall = self._memory.recall_for(user.user_id, request.session_id, history)
             mood = request.mood.type if request.mood else "neutral"
             model_context = request.model_context()
+            if sources := user.previous_web_sources.get(request.session_id):
+                model_context["previousWebSources"] = deepcopy(sources)
             voice = coach_voice(mood, has_history=bool(history))
             guidance = financial_guidance(model_context.get("dailyGuide", {}), has_history=bool(history))
 
@@ -159,6 +161,11 @@ class AgentManager:
             while (len(turns) > self._limits.max_history_turns or
                    sum(len(m["content"]) for turn in turns for m in turn) > self._limits.max_history_chars):
                 turns.pop(0)
+            sources = reply_sources(execution.tool_executions)
+            if turns and sources:
+                user.previous_web_sources[request.session_id] = sources
+            else:
+                user.previous_web_sources.pop(request.session_id, None)
             return execution
         except AgentError as exc:
             public_codes = {"INVALID_RESPONSE", "PROVIDER_ERROR", "STEP_LIMIT",
@@ -266,6 +273,7 @@ class AgentManager:
             engine, user.engine = user.engine, None
             if user.inbox:
                 user.rooms.clear()
+                user.previous_web_sources.clear()
             else:
                 user.retiring = True
                 del self._agents[user.user_id]
