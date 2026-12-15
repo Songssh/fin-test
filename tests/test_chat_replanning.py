@@ -29,6 +29,63 @@ def call(name):
     return {"name": name, "id": name, "arguments": {}}
 
 
+def test_planner_balance_example_survives_replanning_and_runs_a_lookup(queue_api):
+    client, sqs = queue_api
+    travel = {"blockId": 2, "name": "여행", "balance": 350000}
+    receipt = post(client, "노트북 구매 목표액이 얼마였지?", blocks=[BLOCK, travel])
+    first = sqs.next_llm()
+    sqs.reply(first, result=plan_result([plan_step("노트북 목표 확인")]))
+    pending = sqs.next_llm()
+    assert post(client, "그건 취소하고 여행 블록에 지금 얼마 있어?").json()["appended"]
+    sqs.reply(pending, result=chat_result("이전 요청의 답변"))
+    revised = sqs.next_llm()
+
+    assert_goal_schema(first["payload"])
+    assert first["payload"]["response_format"] == revised["payload"]["response_format"]
+    initial = first["payload"]["messages"][0]["content"]
+    followup = revised["payload"]["messages"][0]["content"]
+    for system in (initial, followup):
+        assert "아무런 추가 작업 없이 요청을 종료해도 되는가?" in system
+        assert "과거 대화나 장기 기억만으로 최신 상태를 단정하지 마" in system
+        assert "노트북 구매 목표액" in system and "카페 절약 목표가 이미 있는지만" in system
+    assert "남은 작업이나 질문이 있으면 PLAN" in followup
+
+    # Replay the prompt's example through the Worker schema and the actual tool loop.
+    wrong, correct = followup.split("잘못된 판단\n", 1)[1].split("올바른 판단\n", 1)
+    assert json.loads(wrong)["type"] == "DIRECT"
+    example, _ = json.JSONDecoder().raw_decode(correct)
+    assert example["type"] == "PLAN" and len(example["plan"]["steps"]) == 1
+    sqs.reply(revised, result=chat_result(None, structured=example))
+    step = sqs.next_llm()
+    assert "잘못된 판단" not in step["payload"]["messages"][0]["content"]
+    sqs.reply(step, result=chat_result(None, [call("get_blocks")]))
+    after = sqs.next_llm()
+    assert travel in json.loads(after["payload"]["messages"][-1]["content"])["data"]["blocks"]
+    answer = "여행 블록에 35만 원 있어."
+    sqs.reply(after, result=chat_result(answer))
+    done = finished(client, receipt)
+    assert done["result"] == {"text": answer, "transfer": None}
+    assert done["appliedInputSeq"] == 2 and sqs.sent.empty()
+
+
+@pytest.mark.parametrize("text,answer", [
+    ("안녕!", "안녕! 반가워."),
+    ("오늘 너무 힘들어.", "오늘 많이 힘들었구나."),
+    ("블록 간 이동이 뭐야?", "한 예산 블록의 돈을 다른 블록으로 옮기는 기능이야."),
+])
+def test_direct_is_the_final_answer_without_an_execution_call(queue_api, text, answer):
+    client, sqs = queue_api
+    receipt = post(client, text)
+    decision = sqs.next_llm()
+    system = decision["payload"]["messages"][0]["content"]
+    assert "text가 최종 답변" in system and "실행 Agent도 도구도 호출되지 않아" in system
+    assert "인사와 일상 대화, 공감" in system and "기능 설명" in system
+    sqs.reply(decision, result=direct_result(answer))
+    done = finished(client, receipt)
+    assert done["plan"] is None and done["result"] == {"text": answer, "transfer": None}
+    assert sqs.sent.empty()
+
+
 def test_planner_retries_with_ordered_user_roles_and_checks_followup_source(queue_api):
     client, sqs = queue_api
     original, info, term = "적금을 찾아줘", "나는 대학생이야.", "가입 기간은 1년 이하로."
