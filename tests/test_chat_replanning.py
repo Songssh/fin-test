@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tests.fakes import chat_result, direct_result, finished, plan_result, plan_step
+from tests.fakes import assert_execution_tools, assert_goal_schema, chat_result, direct_result, finished, plan_result, plan_step
 
 
 CHAT = "/internal/ai/coach/chat"
@@ -39,22 +39,22 @@ def test_planner_retries_with_ordered_user_roles_and_checks_followup_source(queu
     sqs.reply(stale, result=direct_result("오래된 답변"))
     latest = sqs.next_llm()
     assert users(latest) == [original, info, term]
-    sqs.reply(latest, result=plan_result([{**plan_step("가입 조건 검토"), "inputExcerpt": term}]))
+    sqs.reply(latest, result=plan_result([plan_step("가입 조건 검토")]))
     step = sqs.next_llm()
     assert users(step)[1:] == [info, term]
-    assert json.loads(users(step)[0])["plan"]["steps"][0]["inputExcerpt"] == term
+    assert json.loads(users(step)[0])["plan"]["steps"] == [plan_step("가입 조건 검토")]
     assert "instruction" not in json.loads(users(step)[0])
     sqs.reply(step, result=chat_result("대학생과 1년 이하 조건을 확인했어요."))
     done = finished(client, receipt)
     assert done["status"] == "completed" and "1년 이하" in done["result"]["text"]
-    assert [s["title"] for s in done["plan"]["steps"]] == ["알려주신 내용 살펴보기"]
+    assert [s["title"] for s in done["plan"]["steps"]] == ["요청 내용 확인하기"]
 
 
-def test_step_change_revises_actual_tool_scope_and_preserves_completed_step(queue_api):
+def test_step_change_preserves_registry_and_preserves_completed_step(queue_api):
     client, sqs = queue_api
     receipt = post(client, "잔액을 읽고 이동을 검토해줘.", blocks=[BLOCK])
     url = receipt.json()["statusUrl"]
-    old_steps = [plan_step("블록 확인", "get_blocks"), plan_step("이동 검토", "propose_block_transfer"),
+    old_steps = [plan_step("블록 확인"), plan_step("이동 검토"),
                  plan_step("이동 안내")]
     sqs.reply(sqs.next_llm(), result=plan_result(old_steps))
     sqs.reply(sqs.next_llm(), result=chat_result(None, [call("get_blocks")]))
@@ -65,24 +65,24 @@ def test_step_change_revises_actual_tool_scope_and_preserves_completed_step(queu
     assert done_step["status"] == "completed" and before["steps"][1]["status"] == "running"
     change = "이동 말고 미배분 자금도 확인해서 잔액을 알려줘."
     post(client, change)
-    # The old step did not execute its required proposal. Its stale answer cannot fail it.
+    # The old step did not execute a proposal. Its stale answer cannot fail it.
     sqs.reply(stale_step, result=chat_result("이동을 완료했어요."))
     planner = sqs.next_llm()
     assert client.get(url).json()["message"] == "추가 요청을 반영하고 있어요."
     state = planner_state(planner)
     assert state["completedSteps"]["1"]["summary"] == "생활비 잔액을 확인했어요."
-    assert state["availableEvidence"]["1"]["output"]["data"]["blocks"] == [BLOCK]
+    assert "availableEvidence" not in state and "get_blocks" not in str(planner)
     assert users(planner)[-1] == change
     assert [m["role"] for m in planner["payload"]["messages"]] == ["system", "user", "assistant", "user"]
-    sqs.reply(planner, result=plan_result([{"completedStep": 1}, plan_step("추가 조회", "get_waiting_funds")],
+    sqs.reply(planner, result=plan_result([old_steps[0], plan_step("추가 조회")],
                                          title="잔액 점검", text="두 잔액을 함께 확인할게요."))
     revised_step = sqs.next_llm()
-    assert [t["name"] for t in revised_step["payload"]["tools"]] == ["get_waiting_funds"]
-    assert "get_waiting_funds" in json.loads(users(revised_step)[0])["instruction"]
+    assert_execution_tools(revised_step["payload"])
+    assert json.loads(users(revised_step)[0])["currentStep"] == 2
     assert json.loads(users(revised_step)[0])["toolEvidence"]["get_blocks"]["data"]["blocks"] == [BLOCK]
     revised = client.get(url).json()
-    assert revised["message"] == "나눌 돈을 확인하고 있어요."
-    assert [s["title"] for s in revised["plan"]["steps"]] == ["블록 상태 살펴보기", "나눌 돈 확인하기"]
+    assert revised["message"] == "요청 내용을 확인하고 있어요."
+    assert [s["title"] for s in revised["plan"]["steps"]] == ["블록 상태 살펴보기", "요청 내용 확인하기 (2/2)"]
     assert revised["plan"]["planRevision"] == 2 and revised["plan"]["steps"][0] == done_step
     assert revised["plan"]["currentStepId"] == revised["plan"]["steps"][1]["stepId"]
     details = client.get("/internal/ai/plans/" + before["planId"], params=OWNER).json()
@@ -98,18 +98,17 @@ def test_step_change_revises_actual_tool_scope_and_preserves_completed_step(queu
 def test_partial_step_receipt_satisfies_revised_step_without_repeat_execution(queue_api):
     client, sqs = queue_api
     receipt = post(client, "생활비와 미배분 자금을 조회해줘.", blocks=[BLOCK])
-    sqs.reply(sqs.next_llm(), result=plan_result([plan_step("두 항목 조회", "get_blocks", "get_waiting_funds")]))
+    sqs.reply(sqs.next_llm(), result=plan_result([plan_step("두 항목 조회")]))
     sqs.reply(sqs.next_llm(), result=chat_result(None, [call("get_blocks")]))
     stale = sqs.next_llm()
     post(client, "미배분 자금은 빼고 생활비만.")
     sqs.reply(stale, result=chat_result(None, [call("get_waiting_funds")]))
     replanner = sqs.next_llm()
     state = planner_state(replanner)
-    assert set(state["availableEvidence"]) == {"1"}
-    assert [m["role"] for m in state["interruptedCalls"]] == ["assistant", "tool"]
-    assert state["interruptedCalls"][1]["tool_call_id"] == "get_blocks"
-    assert "get_waiting_funds" not in str(state["interruptedCalls"])
-    selection = {**plan_step("생활비만 안내", "get_blocks"), "reuseEvidence": [1]}
+    assert "availableEvidence" not in state and "interruptedCalls" not in state
+    assert_goal_schema(replanner["payload"])
+    assert "get_blocks" not in str(replanner)
+    selection = plan_step("생활비만 안내")
     sqs.reply(replanner, result=plan_result([selection]))
     revised_step = sqs.next_llm()
     assert json.loads(users(revised_step)[0])["toolEvidence"]["get_blocks"]["data"]["blocks"] == [BLOCK]
