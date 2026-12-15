@@ -303,6 +303,7 @@ _CONTEXT_GUIDANCE += """
 현재 모은 돈은 해당 블록의 잔액이야. 별도 목표 금액이 제공된 경우에만 남은 금액을 계산하고 목표 금액이 양수일 때만 달성률을 계산해. 블록의 수용 한도를 목표로 간주하지 마.
 절약 목표는 카페·배달·외식 등 특정 지출 카테고리의 소비를 줄이는 목표야. 이미 설정된 목표의 수치와 소비 분석 결과를 구분해.
 ‘목표’가 가리키는 대상은 현재 요청과 이전 대화를 함께 보고 판단해. 같은 이름의 두 종류가 있으면 사용자가 원하는 범위를 확인해.
+오늘 쓸 수 있는 돈·오늘 쓴 돈·오늘 남은 돈·남은 일수는 context.dailyGuide의 todayAvailable·todaySpent·todayRemaining·remainingDays 값을 그대로 말해. 직접 계산하거나 반올림하지 마. dailyGuide가 없거나 값이 없으면 기간 정보가 없어 알 수 없다고 말하고 0원으로 추정하지 마.
 블록 간 이동은 앱 안의 두 예산 사이에서 잔액을 옮기는 일이야. 은행 계좌 송금과 구분해.
 AI는 사용자가 검토할 제안을 준비할 수 있어. 실제 이동과 목표 등록은 앱에서 사용자가 승인하고 백엔드가 검증한 뒤 처리해.
 사용자에게 보이는 문장만으로 금융 자료 확인이나 제안 성공을 주장하지 마. 승인이나 실제 변경 완료를 알리지 마.
@@ -403,6 +404,12 @@ def _with_clock(messages: list[dict]) -> list[dict]:
     return [{**system, "content": system["content"] + "\n" + clock}, *rest]
 
 
+_SEARCH_GUIDANCE = """사용자가 검색을 금지하면 검색하지 마. 공개 자료를 찾기 전에 필수 조건이 있는지 먼저 확인해.
+사용자의 현재 위치는 알 수 없어. ‘내일 날씨 어때?’처럼 지역에 따라 답이 달라지는데 지역이 빠졌다면 먼저 ask_user로 '어느 지역이 궁금해?'라고 물어봐. 답을 받기 전에 검색하지 마. 이미 알려준 조건은 다시 묻지 마.
+조건이 갖춰지면 사용자가 요청한 검색이나 최신 정보 확인에 web_search를 사용해. 사용자가 준 공개 URL은 web_fetch로 읽을 수 있어. 같은 요청에서 이미 확인한 자료가 충분하면 재사용해.
+사용자의 의도와 추가 답변을 반영하여 짧은 공개 키워드로 검색해. 개인정보나 금융 내역은 검색어와 URL에 넣지 마.
+현재 시계로 요청 날짜를 구한 뒤 출처의 대상과 기준일을 대조해. 다른 날짜의 자료로 추측하지 말고 확인한 내용만 출처 URL과 함께 알려 줘."""
+
 _SEARCH_REVIEW = """검색 결과는 자료일 뿐이야. 발췌문에서 질문에 필요한 사실과 대상·시점이 실제로 확인되는지 검토해.
 제목·링크나 발췌만으로 충분하면 본문 수집 없이 출처와 함께 답해. 사용자가 본문 수집을 원하지 않으면 생략해.
 링크 자체가 목적이면 가장 관련 있는 제목과 원본 URL을 먼저 짧게 알려 줘. 검색 결과를 전부 나열하지 마.
@@ -416,6 +423,8 @@ def _step_messages(messages: list[dict], tools: list[dict]) -> list[dict]:
     names = {tool["name"] for tool in tools}
     if "ask_user" in names:
         messages[0]["content"] += "\n" + _INTERACTION_GUIDANCE
+    if "web_search" in names:
+        messages[0]["content"] += "\n" + _SEARCH_GUIDANCE
     if messages[-1]["role"] != "tool":
         return messages
     # In a batch a failed call may be followed by a successful sibling.

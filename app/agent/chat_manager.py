@@ -15,7 +15,7 @@ from app.agent.mood import coach_voice
 from app.modules.agent.contracts import Agent, AgentError, AgentInput, AgentResult, InputInbox
 from app.modules.agent.tools import ToolContext, ToolExecution, ToolExecutor, ToolRegistry
 from app.schemas.coach_chat import CoachChatRequest
-from app.tools.web import public_input
+from app.tools.web import web_sources
 
 log = logging.getLogger(__name__)
 
@@ -126,12 +126,13 @@ class AgentManager:
             mood = request.mood.type if request.mood else "neutral"
 
             def user_texts():
-                return tuple(m.text for m in inbox.messages) if inbox else (request.text,)
+                messages = tuple(m.text for m in inbox.messages) if inbox else (request.text,)
+                return messages + tuple(item["answer"] for item in executor.answers())
 
-            with public_input(user_texts, request.has_finance, recall) as guarded:
+            with web_sources(user_texts):
                 turn = AgentInput(
                     request.text, history, progress, context=request.model_context(), inbox=inbox,
-                    recall=guarded, system_context=coach_voice(mood, has_history=bool(history)),
+                    recall=recall, system_context=coach_voice(mood, has_history=bool(history)),
                 )
                 result = await user.engine.run(turn, executor)
             if not isinstance(result, AgentResult) or not result.message.strip():

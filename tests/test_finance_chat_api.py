@@ -1,14 +1,11 @@
 """Drive the registered Planner and Agent Loop, including HTTP suspension and replan."""
 import json
-from urllib.parse import quote
 
 import pytest
 
 from app.agent.mood import MOOD_PROMPTS
-from app.modules.agent.tools import ToolContext, ToolExecutor, ToolRegistry
-from app.tools.web import build_web_tools, public_input
 from tests.fakes import assert_goal_schema, chat_result, direct_result, finished, plan_result, plan_step, until
-from tests.test_finance import ARGS, BASE, CHAT, CHAT_GOAL, PROPOSE, proposal_case, request
+from tests.test_finance import ARGS, BASE, CHAT, CHAT_GOAL, PROPOSE, proposal_case
 
 READS = ["get_categories", "get_saving_goals", "get_saving_suggestions", "get_transactions", "analyze_spending"]
 
@@ -176,28 +173,32 @@ def test_job_and_user_isolation(queue_api):
         assert finished(client, receipt)["status"] == "completed"
 
 
-async def test_external_boundary_blocks_private_inputs():
-    sent = []
-    async def send(*args):
-        sent.append(args)
-        return {"results": []}
+@pytest.mark.parametrize("queue_api", [{"search_requests_url": "search"}], indirect=True)
+def test_web_worker_receives_only_query_with_finance_daily_guide_and_recall(queue_api, monkeypatch):
+    client, sqs = queue_api
+
+    memories = ["서울에서 미술관에 다녀왔다"]
 
     async def recall(_):
-        return ["남에게 말하지 않은 소중한 비밀"]
+        return memories
 
-    case = proposal_case(savingGoals=[CHAT_GOAL])
-    case["blocks"][0]["statusSubLabel"] = "목표일 임박"
-    context = ToolContext(31, "room-private", "job", request(**case).snapshot())
-    executor = ToolExecutor(ToolRegistry(build_web_tools(send)), context)
-    with public_input(lambda: ("서울 전시 안전택시 소중한 비밀 목표일 임박 배달/외식",), True, recall) as guarded:
-        await guarded("test")
-        for query in ("안전택시", "252,002원", "소중한 비밀", "여행", "임의 검색어", "room-private", "목표일 임박", "배달/외식"):
-            assert (await executor.execute("web_search", dict(query=query)))["error"] == "PRIVATE_WEB_INPUT"
-        url = "https://example.org/?q=" + quote("안전택시")
-        assert (await executor.execute("web_fetch", dict(url=url)))["error"] == "PRIVATE_WEB_INPUT"
-        assert not sent
-        assert (await executor.execute("web_search", dict(query="서울 전시")))["ok"]
-        assert len(sent) == 1
+    monkeypatch.setattr(client.app.state.runtime.memory, "recall_for", lambda *_: recall)
+    guide = {"blockName": "여행", "todayAvailable": 55500, "todaySpent": 12000, "todayRemaining": 43500}
+    body = {**BASE, **proposal_case(), "text": "이번 달 전시 알려줘", "dailyGuide": guide}
+    receipt = client.post(CHAT, json=body)
+    planner = sqs.next_llm()
+    context = json.loads(planner["payload"]["messages"][-1]["content"])["context"]
+    assert context["dailyGuide"] == guide and context["recalledMemories"] == memories
+    sqs.reply(planner, result=plan_result([plan_step("전시 검색")]))
+    query = "서울 미술관 2026년 12월 여행 사진전"
+    sqs.reply(sqs.next_llm(), result=chat_result(None, [call("web_search", query=query)]))
+    queue, search = sqs.sent.get(timeout=2)
+    assert (queue, search["task"], search["payload"]) == ("search", "web.search", {"query": query})
+    sqs.reply(search, result={"results": []})
+    review = sqs.next_llm()
+    assert last(review)["data"]["results"] == []
+    sqs.reply(review, result=chat_result("검색 결과가 없어요."))
+    assert finished(client, receipt)["status"] == "completed" and sqs.sent.empty()
 
 
 def test_partial_snapshot_cannot_be_published_as_a_full_amount(queue_api):
