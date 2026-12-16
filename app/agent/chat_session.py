@@ -37,6 +37,7 @@ class UserSession:
     running: bool = False
     archiving: bool = False
     summary_task: asyncio.Task[bool] | None = None
+    memory_generation: int = 0
     retiring: bool = False
     last_activity: float = field(default_factory=time.monotonic)
 
